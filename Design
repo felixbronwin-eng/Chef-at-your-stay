@@ -1,0 +1,208 @@
+{
+  "name": "chef-at-your-stay",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start -p 3000",
+    "lint": "next lint"
+  },
+  "dependencies": {
+    "next": "14.0.0",
+    "react": "18.2.0",
+    "react-dom": "18.2.0",
+    "pg": "^8.11.0",
+    "axios": "^1.4.0",
+    "dotenv": "^16.3.1"
+  }
+}# Database
+DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/chefatyourstay
+
+# Next and API
+NEXT_PUBLIC_API_URL=http://localhost:3000
+JWT_SECRET=change_this_secret
+
+# Paystack (test key)
+PAYSTACK_SECRET_KEY=sk_test_xxx
+
+# App
+NEXT_PUBLIC_FRONTEND_URL=http://localhost:3000/** @type {import('next').NextConfig} */
+const nextConfig = {
+  reactStrictMode: true,
+  env: {
+    NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL,
+    NEXT_PUBLIC_FRONTEND_URL: process.env.NEXT_PUBLIC_FRONTEND_URL
+  }
+}
+module.exports = nextConfig// lib/db.js
+const { Pool } = require('pg')
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL
+})
+
+module.exports = {
+  query: (text, params) => pool.query(text, params),
+  pool
+}// pages/api/health.js
+export default function handler(req, res) {
+  res.status(200).json({ ok: true, env: process.env.NODE_ENV || 'dev' })
+}// pages/api/bookings/init.js
+import axios from 'axios'
+import { v4 as uuidv4 } from 'uuid'
+import db from '../../../lib/db' // adapt import usage for Next API (use require if needed)
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' })
+
+  try {
+    const { chefId, menuId, slot, guests, dietary, customerEmail } = req.body
+    if (!chefId || !slot || !customerEmail) return res.status(400).json({ error: 'Missing fields' })
+
+    // For demo: compute amount (in cents)
+    const amount = 250000 // ZAR cents — replace with real menu lookup later
+    const reference = `booking_${uuidv4()}`
+
+    // Initialize Paystack transaction (server-side)
+    const payload = {
+      email: customerEmail,
+      amount,
+      currency: 'ZAR',
+      reference,
+      callback_url: `${process.env.NEXT_PUBLIC_FRONTEND_URL}/booking-success`
+    }
+
+    const r = await axios.post('https://api.paystack.co/transaction/initialize', payload, {
+      headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` }
+    })
+
+    const { authorization_url } = r.data.data
+
+    // Store provisional booking in DB (PENDING)
+    const insertQuery = `
+      INSERT INTO bookings (id, chef_id, customer_id, menu_id, slot_timestamptz, status, amount, currency, paystack_ref)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      RETURNING id;
+    `
+    // For now customer_id is null until user creates account — store customer email in a separate table later.
+    const bookingId = uuidv4()
+    await db.query(insertQuery, [bookingId, chefId, null, menuId, slot, 'PENDING', amount, 'ZAR', reference])
+
+    return res.status(201).json({
+      bookingId,
+      amount,
+      currency: 'ZAR',
+      paystack: { authorization_url, reference }
+    })
+  } catch (err) {
+    console.error('Paystack init error', err?.response?.data || err.message)
+    return res.status(500).json({ error: 'Payment initialization failed' })
+  }
+}// pages/api/webhooks/paystack.js
+import axios from 'axios'
+import db from '../../../lib/db'
+
+export const config = { api: { bodyParser: false } } // Paystack prefers raw body verification in production
+
+export default async function handler(req, res) {
+  // In production: verify Paystack signature using header and raw body
+  try {
+    const event = req.body // for now assume parsed JSON
+    if (event.event === 'charge.success') {
+      const reference = event.data.reference
+      // verify server-side
+      const r = await axios.get(`https://api.paystack.co/transaction/verify/${reference}`, {
+        headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` }
+      })
+      if (r.data.data && r.data.data.status === 'success') {
+        // mark booking CONFIRMED
+        await db.query('UPDATE bookings SET status=$1 WHERE paystack_ref=$2', ['CONFIRMED', reference])
+      }
+    }
+    res.status(200).json({ received: true })
+  } catch (err) {
+    console.error('Webhook error', err?.response?.data || err.message)
+    res.status(500).json({ error: 'webhook handling failed' })
+  }
+}// pages/index.js
+import Link from 'next/link'
+
+export default function Home() {
+  return (
+    <main className="max-w-4xl mx-auto p-6">
+      <header className="flex justify-between items-center">
+        <h1 className="text-2xl font-bold">Chef at Your Stay</h1>
+      </header>
+
+      <section className="mt-8">
+        <h2 className="text-xl">Find a private chef</h2>
+        <div className="mt-4">
+          <input placeholder="Search city, cuisine" className="p-2 border rounded w-full" />
+        </div>
+      </section>
+
+      <section className="mt-6 grid grid-cols-3 gap-4">
+        <div className="p-4 border rounded">Chef A</div>
+        <div className="p-4 border rounded">Chef B</div>
+        <div className="p-4 border rounded">Chef C</div>
+      </section>
+    </main>
+  )
+}// pages/chef/[id].js
+import { useRouter } from 'next/router'
+import Link from 'next/link'
+
+export default function ChefProfile() {
+  const router = useRouter()
+  const { id } = router.query
+
+  return (
+    <div className="max-w-3xl mx-auto p-6">
+      <h1 className="text-2xl font-bold">Chef {id}</h1>
+      <p className="mt-2">Sample bio and menus</p>
+      <Link href={`/book/${id}`} className="inline-block mt-4 px-4 py-2 bg-blue-600 text-white rounded">Book</Link>
+    </div>
+  )
+}// pages/book/[id].js
+import { useState } from 'react'
+import { useRouter } from 'next/router'
+import axios from 'axios'
+
+export default function BookingPage() {
+  const router = useRouter()
+  const { id } = router.query
+  const [email, setEmail] = useState('test@example.com')
+  const [slot, setSlot] = useState('')
+  const [loading, setLoading] = useState(false)
+
+  async function handlePay() {
+    setLoading(true)
+    try {
+      const res = await axios.post('/api/bookings/init', {
+        chefId: id,
+        menuId: null,
+        slot,
+        guests: 2,
+        dietary: '',
+        customerEmail: email
+      })
+      window.location.href = res.data.paystack.authorization_url
+    } catch (err) {
+      console.error(err)
+      alert('Payment initialization failed')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <div className="max-w-2xl mx-auto p-6">
+      <h1 className="text-2xl">Book Chef {id}</h1>
+      <label className="block mt-4">Your email</label>
+      <input value={email} onChange={(e) => setEmail(e.target.value)} className="p-2 border rounded w-full" />
+      <label className="block mt-4">Date & time</label>
+      <input type="datetime-local" onChange={(e) => setSlot(e.target.value)} className="p-2 border rounded w-full" />
+      <button onClick={handlePay} className="mt-6 px-4 py-2 bg-green-600 text-white rounded" disabled={loading}>Pay (sandbox)</button>
+    </div>
+  )
+}
